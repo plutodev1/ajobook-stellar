@@ -5,9 +5,9 @@
 // the one-time setup screen to start another one.
 // Deploy a fresh book with `npm run deploy` (see scripts/deploy.mjs).
 export const STELLAR = {
-  // Stellar testnet, kept in test XLM (deployed 12 Nov 2026)
-  circles: "CCZ44HGELOAE7WM6JE6LG6VA3KIYKKS6XFPZRYJDOWJWV42UPYRY6WPA",
+  // Stellar testnet, kept in test XLM (deployed 30 Nov 2026)
+  circles: "CABX3ICGFBYJIDKFUALG6XDQHFV2IAVHEEXISKJT6UKJU23OR4WQP47W",
 };
 
 // The same contract kept in test USDC: add
-// ?book=CCR7PIGHBTXL7KKAOSHOWOYQJNJ35KLEUTGST3IQYQSSGRIARU2TBVNE to the link.
+// ?book=CBFTAOODSHRWXTTEYBKTC5LBCPLNXTRLJBLDI3UNBOTZNE2BN2ENCQOE to the link.

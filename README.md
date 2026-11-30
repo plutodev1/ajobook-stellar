@@ -60,8 +60,8 @@ And for when things don't go to plan:
 
 | Book | Contract on Stellar testnet |
 | --- | --- |
-| Test XLM (the default) | [`CCZ44HGE…Y6WPA`](https://stellar.expert/explorer/testnet/contract/CCZ44HGELOAE7WM6JE6LG6VA3KIYKKS6XFPZRYJDOWJWV42UPYRY6WPA) |
-| Test USDC (add `?book=CCR7PIGHBTXL7KKAOSHOWOYQJNJ35KLEUTGST3IQYQSSGRIARU2TBVNE` to the link) | [`CCR7PIGH…TBVNE`](https://stellar.expert/explorer/testnet/contract/CCR7PIGHBTXL7KKAOSHOWOYQJNJ35KLEUTGST3IQYQSSGRIARU2TBVNE) |
+| Test XLM (the default) | [`CABX3ICG…WQP47W`](https://stellar.expert/explorer/testnet/contract/CABX3ICGFBYJIDKFUALG6XDQHFV2IAVHEEXISKJT6UKJU23OR4WQP47W) |
+| Test USDC (add `?book=CBFTAOODSHRWXTTEYBKTC5LBCPLNXTRLJBLDI3UNBOTZNE2BN2ENCQOE` to the link) | [`CBFTAOOD…ENCQOE`](https://stellar.expert/explorer/testnet/contract/CBFTAOODSHRWXTTEYBKTC5LBCPLNXTRLJBLDI3UNBOTZNE2BN2ENCQOE) |
 
 Add `?book=new` to the link to set up a separate book for your own community (two signatures).
 
