@@ -13,9 +13,9 @@ Nobody holds the money.
 ## How it works
 
 1. **A host opens a circle**: its name, the host's own name, the contribution, and how often
-   (daily, weekly, monthly, or every 5 minutes for a live demo).
-2. **Members join by link or QR code** from their own wallets and write their own names in the book.
-   They collect in the order they joined.
+   (every 5 minutes for a live demo, daily, weekly, monthly or every 3 months).
+2. **Members join by link or QR code** from their own wallets and write their own names in the book,
+   up to 30 per circle.
 3. **The host starts the circle.** Each turn every member pays in with one signature.
 4. **Automatic payout.** The moment the last member pays, the contract sends the whole pot to the
    member whose turn it is.
@@ -32,6 +32,16 @@ And for when things don't go to plan:
   already paid out, shared among the members who collected before they joined, so everyone ends square.
 - **No stuck money.** Anything the contract could not deliver (for example to a wallet that can't
   hold USDC yet) waits in the book under that member's name until they collect it.
+- **Circle types.** Collect in joining order, in an order the host sets, or by random draw at the
+  start. Run 1 to 12 rounds, so everyone can collect more than once.
+- **Emergency swap.** Two members who haven't collected yet in the round can swap places: one asks,
+  the other accepts.
+- **Reputation.** Each member's paid and missed turns follow them across every circle in the book, and
+  a host can require a clean record (or at most 1 or 3 missed turns) to join.
+- **Reminders.** A countdown to each deadline, an "Add to calendar" file with alerts, a "Remind the
+  group on WhatsApp" message, and browser notifications while the page is open.
+- **Local languages.** English, Pidgin, Yorùbá, Igbo and Hausa (machine-drafted; native-speaker review
+  welcome).
 - **The book's history.** Every circle shows what has happened in it, each line linked to its
   transaction on Stellar.
 
@@ -59,7 +69,7 @@ Add `?book=new` to the link to set up a separate book for your own community (tw
 
 | Path | What |
 | --- | --- |
-| [`contract/contracts/ajo-circle`](contract/contracts/ajo-circle/src/lib.rs) | The Soroban contract (Rust) and its 19 tests |
+| [`contract/contracts/ajo-circle`](contract/contracts/ajo-circle/src/lib.rs) | The Soroban contract (Rust) and its 26 tests |
 | [`web/src/chain.js`](web/src/chain.js) | Everything the app does on the network |
 | [`web/src/main.js`](web/src/main.js) | The page |
 | [`web/scripts/e2e.mjs`](web/scripts/e2e.mjs) | Deploys a fresh book on testnet and runs a circle end to end |

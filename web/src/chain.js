@@ -65,6 +65,12 @@ const CONTRACT_ERRORS = {
   17: "This circle is full (30 members).",
   18: "A circle needs at least two members before it can start.",
   19: "The host can’t leave their own circle — cancel it instead.",
+  20: "This circle only takes members with a good payment record, and this wallet has missed too many turns.",
+  21: "That order doesn’t work: list every member exactly once.",
+  22: "There’s no swap request waiting from that member.",
+  23: "One of you has already collected in this round, so you can’t swap places.",
+  24: "A circle can run between 1 and 12 rounds.",
+  25: "New members can only join during the first round.",
 };
 // The token contract has its own numbering; these come up when paying in.
 const TOKEN_ERRORS_WHEN_PAYING = {
@@ -188,15 +194,25 @@ export function openBook(contractId, wallet = null) {
     circle: (id) => read("get_circle", { id }),
     circles: () => read("get_circles", { start: 0, limit: 200 }),
     /** The host opens a circle and is its first member. Returns { hash, result: newCircleId }. */
-    createCircle: ({ name, hostName, contribution, roundDuration, deposit = 0n }) =>
-      write("create_circle", {
+    createCircle: ({ name, hostName, contribution, roundDuration, deposit = 0n, orderMode = 0, cycles = 1, maxMissed = ANYONE }) =>
+      write("create_custom_circle", {
         host: me(),
         name,
         host_name: hostName,
         contribution: BigInt(contribution),
         round_duration: BigInt(roundDuration),
         deposit: BigInt(deposit),
+        options: { order_mode: orderMode, cycles, max_missed: maxMissed },
       }),
+    /** Host, before the start, host-ordered circles: who collects when. */
+    setOrder: (id, order) => write("set_order", { id, order }),
+    requestSwap: (id, withMember) => write("request_swap", { id, member: me(), with: withMember }),
+    acceptSwap: (id, requester) => write("accept_swap", { id, member: me(), requester }),
+    cancelSwap: (id) => write("cancel_swap", { id, member: me() }),
+    /** For each member in order: who they asked to swap with, or null. */
+    swapRequests: (id) => read("get_swap_requests", { id }),
+    /** Payment records (across every circle in this book), same order as `members`. */
+    reputations: (members) => read("get_reputations", { members }),
     join: (id, name) => write("join", { id, member: me(), name }),
     leave: (id) => write("leave", { id, member: me() }),
     start: (id) => write("start", { id }),
@@ -208,6 +224,10 @@ export function openBook(contractId, wallet = null) {
     history: () => bookHistory(contractId),
   };
 }
+
+/** Collecting order modes, and the "anyone can join" value for max_missed. */
+export const ORDER = { JOINED: 0, HOST: 1, RANDOM: 2 };
+export const ANYONE = 4294967295;
 
 /** What a new member pays to join right now: { deposit, catchUp, thisTurn, total }. */
 export function joinCost(c) {

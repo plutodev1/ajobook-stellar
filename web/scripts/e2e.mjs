@@ -114,6 +114,26 @@ async function main() {
   const paidOut = history.find((h) => h.kind === "paid_out");
   check("a history line carries circle, member, amount and transaction", paidOut && paidOut.circle === 0 && paidOut.member === ada.publicKey && paidOut.amount === 3n * dues && /^[0-9a-f]{64}$/.test(paidOut.hash) && paidOut.at > 1_700_000_000);
 
+  // --- new circle types: host-set order, two rounds, swaps, reputation ---
+  const { ORDER, ANYONE } = await import("../src/chain.js");
+  const made = await book(bola).createCircle({ name: "E2E two rounds", hostName: "Bola", contribution: dues, roundDuration: 300, orderMode: ORDER.HOST, cycles: 2, maxMissed: 0 });
+  const id2 = Number(made.result);
+  await book(chidi).join(id2, "Chidi");
+  await book(dayo).join(id2, "Dayo");
+  await book(bola).setOrder(id2, [dayo.publicKey, chidi.publicKey, bola.publicKey]);
+  c = await reader.circle(id2);
+  check("the host set who collects when", c.names.join() === "Dayo,Chidi,Bola" && Number(c.cycles) === 2 && Number(c.order_mode) === ORDER.HOST);
+  await book(bola).start(id2);
+  await book(chidi).requestSwap(id2, bola.publicKey);
+  const asks = await reader.swapRequests(id2);
+  check("Chidi’s swap request is waiting for Bola", asks[1] === bola.publicKey);
+  await book(bola).acceptSwap(id2, chidi.publicKey);
+  c = await reader.circle(id2);
+  check("Bola and Chidi swapped places", c.names.join() === "Dayo,Bola,Chidi");
+  const reps = await reader.reputations([ada.publicKey, bola.publicKey]);
+  check("payment records follow members across circles", Number(reps[0].turns_paid) >= 1 && Number(reps[1].circles_joined) === 2 && Number(reps[1].turns_missed) === 0);
+  check("the anyone-can-join value reads back", Number((await reader.circle(0)).max_missed) === ANYONE);
+
   console.log(process.exitCode ? "\nSomething is off — see FAIL above." : `\nAll good. Book: ${contractId}`);
 }
 

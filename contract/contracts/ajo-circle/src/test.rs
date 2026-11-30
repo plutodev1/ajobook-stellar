@@ -532,3 +532,211 @@ fn an_undeliverable_payout_waits_for_the_member_and_never_blocks_the_circle() {
     assert_eq!(ajo.get_circle(&id).owed, vec![&env, 0, 0]);
     assert_eq!(ajo.try_claim(&id, &ada), Err(Ok(Error::NothingToClaim)));
 }
+
+// ---------- reputation, order, swaps, longer circles ----------
+
+fn opts(order_mode: u32, cycles: u32, max_missed: u32) -> CircleOptions {
+    CircleOptions { order_mode, cycles, max_missed }
+}
+
+impl Book<'_> {
+    fn custom(&self, deposit: i128, o: CircleOptions) -> u32 {
+        let e = &self.env;
+        self.ajo.create_custom_circle(&self.ada, &s(e, "Custom circle"), &s(e, "Ada"), &DUES, &WEEK, &deposit, &o)
+    }
+    /// Everyone who hasn't paid the current turn pays it (closing the turn).
+    fn all_pay(&self, id: u32) {
+        let c = self.ajo.get_circle(&id);
+        for (i, m) in c.members.iter().enumerate() {
+            if !c.paid.get_unchecked(i as u32) {
+                self.ajo.contribute(&id, &m);
+            }
+        }
+    }
+}
+
+#[test]
+fn reputation_follows_members_across_circles() {
+    let b = setup();
+    let id = b.open(DUES);
+    b.all_pay(id); // turn 1: everyone pays
+    // turn 2: Chidi misses
+    b.ajo.contribute(&id, &b.ada);
+    b.ajo.contribute(&id, &b.bola);
+    b.env.ledger().set_timestamp(START + 2 * WEEK + 1);
+    b.ajo.close_round(&id);
+    b.all_pay(id); // turn 3 finishes the circle
+    assert!(b.ajo.get_circle(&id).finished);
+
+    let ada = b.ajo.get_reputation(&b.ada);
+    assert_eq!(ada, Reputation { circles_joined: 1, circles_completed: 1, turns_paid: 3, turns_missed: 0 });
+    let chidi = b.ajo.get_reputation(&b.chidi);
+    assert_eq!(chidi, Reputation { circles_joined: 1, circles_completed: 1, turns_paid: 2, turns_missed: 1 });
+    let both = b.ajo.get_reputations(&vec![&b.env, b.ada.clone(), b.chidi.clone()]);
+    assert_eq!(both.get_unchecked(1).turns_missed, 1);
+
+    // A strict circle: no missed turns allowed. Chidi can't join, Bola can.
+    let strict = b.custom(0, opts(ORDER_JOINED, 1, 0));
+    assert_eq!(b.ajo.try_join(&strict, &b.chidi, &s(&b.env, "Chidi")), Err(Ok(Error::ReputationTooLow)));
+    b.ajo.join(&strict, &b.bola, &s(&b.env, "Bola"));
+    // Leaving undoes the "joined" count.
+    b.ajo.leave(&strict, &b.bola);
+    assert_eq!(b.ajo.get_reputation(&b.bola).circles_joined, 1);
+}
+
+#[test]
+fn host_sets_the_collecting_order_before_the_start() {
+    let b = setup();
+    let id = b.custom(0, opts(ORDER_HOST, 1, ANYONE));
+    b.ajo.join(&id, &b.bola, &s(&b.env, "Bola"));
+    b.ajo.join(&id, &b.chidi, &s(&b.env, "Chidi"));
+    let order = vec![&b.env, b.chidi.clone(), b.ada.clone(), b.bola.clone()];
+    b.ajo.set_order(&id, &order);
+    let c = b.ajo.get_circle(&id);
+    assert_eq!(c.members, order);
+    assert_eq!(c.names, vec![&b.env, s(&b.env, "Chidi"), s(&b.env, "Ada"), s(&b.env, "Bola")]);
+
+    // Not a full list, a duplicate, or a stranger: refused.
+    assert_eq!(b.ajo.try_set_order(&id, &vec![&b.env, b.ada.clone(), b.bola.clone()]), Err(Ok(Error::BadOrder)));
+    assert_eq!(b.ajo.try_set_order(&id, &vec![&b.env, b.ada.clone(), b.ada.clone(), b.bola.clone()]), Err(Ok(Error::BadOrder)));
+    let x = b.newcomer();
+    assert_eq!(b.ajo.try_set_order(&id, &vec![&b.env, b.ada.clone(), b.bola.clone(), x]), Err(Ok(Error::BadOrder)));
+
+    b.ajo.start(&id);
+    b.all_pay(id);
+    // Chidi collected first.
+    assert_eq!(b.money.balance(&b.chidi), PURSE + 2 * DUES);
+    assert_eq!(b.ajo.try_set_order(&id, &order), Err(Ok(Error::AlreadyStarted)));
+
+    // Only host-ordered circles accept an order.
+    let plain = b.gather(0);
+    assert_eq!(b.ajo.try_set_order(&plain, &vec![&b.env, b.bola.clone(), b.ada.clone(), b.chidi.clone()]), Err(Ok(Error::BadOrder)));
+}
+
+#[test]
+fn random_order_is_drawn_at_the_start() {
+    let b = setup();
+    let id = b.custom(DUES, opts(ORDER_RANDOM, 1, ANYONE));
+    let mut joined = std::vec::Vec::new();
+    joined.push(b.ada.clone());
+    for _ in 0..7 {
+        let m = b.newcomer();
+        b.ajo.join(&id, &m, &s(&b.env, "Member"));
+        joined.push(m);
+    }
+    b.ajo.start(&id);
+    let c = b.ajo.get_circle(&id);
+    // Same members, each once, names still beside the right wallet.
+    assert_eq!(c.members.len(), 8);
+    for m in joined.iter() {
+        assert!(c.members.contains(m));
+    }
+    let ada_at = c.members.first_index_of(&b.ada).unwrap();
+    assert_eq!(c.names.get_unchecked(ada_at), s(&b.env, "Ada"));
+    // Eight members almost never land back in joining order.
+    let same = (0..8).all(|i| c.members.get_unchecked(i) == joined[i as usize]);
+    assert!(!same);
+    b.check_books_balance(id);
+}
+
+#[test]
+fn members_can_swap_places_when_both_agree() {
+    let b = setup();
+    let id = b.open(DUES);
+    // Turn 1 (Ada) is running. Bola (2nd) and Chidi (3rd) swap.
+    b.ajo.request_swap(&id, &b.bola, &b.chidi);
+    assert_eq!(b.ajo.get_swap_request(&id, &b.bola), Some(b.chidi.clone()));
+    assert_eq!(b.ajo.get_swap_requests(&id), vec![&b.env, None, Some(b.chidi.clone()), None]);
+    // Only the member who was asked can accept.
+    assert_eq!(b.ajo.try_accept_swap(&id, &b.ada, &b.bola), Err(Ok(Error::NoSwapRequest)));
+    b.ajo.accept_swap(&id, &b.chidi, &b.bola);
+    let c = b.ajo.get_circle(&id);
+    assert_eq!(c.members, vec![&b.env, b.ada.clone(), b.chidi.clone(), b.bola.clone()]);
+    assert_eq!(c.names, vec![&b.env, s(&b.env, "Ada"), s(&b.env, "Chidi"), s(&b.env, "Bola")]);
+    assert_eq!(b.ajo.get_swap_request(&id, &b.bola), None);
+
+    b.all_pay(id); // Ada collects
+    // Ada has collected this rotation, so she can't swap any more.
+    assert_eq!(b.ajo.try_request_swap(&id, &b.ada, &b.bola), Err(Ok(Error::AlreadyCollected)));
+    b.all_pay(id); // Chidi collects (swapped forward)
+    assert_eq!(b.money.balance(&b.chidi), PURSE - DUES - 2 * DUES + 3 * DUES);
+    // Withdrawing a request.
+    let other = b.custom(0, opts(ORDER_JOINED, 1, ANYONE));
+    b.ajo.join(&other, &b.bola, &s(&b.env, "Bola"));
+    b.ajo.request_swap(&other, &b.bola, &b.ada);
+    b.ajo.cancel_swap(&other, &b.bola);
+    assert_eq!(b.ajo.get_swap_request(&other, &b.bola), None);
+    assert_eq!(b.ajo.try_accept_swap(&other, &b.ada, &b.bola), Err(Ok(Error::NoSwapRequest)));
+    b.check_books_balance(id);
+}
+
+#[test]
+fn a_circle_can_run_several_rotations() {
+    let b = setup();
+    let id = b.custom(DUES, opts(ORDER_JOINED, 2, ANYONE));
+    b.ajo.join(&id, &b.bola, &s(&b.env, "Bola"));
+    b.ajo.join(&id, &b.chidi, &s(&b.env, "Chidi"));
+    b.ajo.start(&id);
+    for turn in 0..6 {
+        assert!(!b.ajo.get_circle(&id).finished, "finished early at turn {turn}");
+        b.all_pay(id);
+    }
+    let c = b.ajo.get_circle(&id);
+    assert!(c.finished);
+    assert_eq!(c.received, vec![&b.env, 6 * DUES, 6 * DUES, 6 * DUES]);
+    for m in [&b.ada, &b.bola, &b.chidi] {
+        b.ajo.claim(&id, m); // deposit back
+        assert_eq!(b.money.balance(m), PURSE);
+    }
+    assert_eq!(b.ajo.get_reputation(&b.bola).turns_paid, 6);
+    assert_eq!(b.ajo.get_reputation(&b.bola).circles_completed, 1);
+
+    // Too many rotations, or an unknown order mode: refused.
+    let e = &b.env;
+    assert_eq!(b.ajo.try_create_custom_circle(&b.ada, &s(e, "x"), &s(e, "Ada"), &DUES, &WEEK, &0, &opts(0, 0, ANYONE)), Err(Ok(Error::BadCycles)));
+    assert_eq!(b.ajo.try_create_custom_circle(&b.ada, &s(e, "x"), &s(e, "Ada"), &DUES, &WEEK, &0, &opts(0, MAX_CYCLES + 1, ANYONE)), Err(Ok(Error::BadCycles)));
+    assert_eq!(b.ajo.try_create_custom_circle(&b.ada, &s(e, "x"), &s(e, "Ada"), &DUES, &WEEK, &0, &opts(3, 1, ANYONE)), Err(Ok(Error::BadOrder)));
+}
+
+#[test]
+fn late_joiners_only_during_the_first_rotation() {
+    let b = setup();
+    let id = b.custom(0, opts(ORDER_JOINED, 2, ANYONE));
+    b.ajo.join(&id, &b.bola, &s(&b.env, "Bola"));
+    b.ajo.start(&id);
+    b.all_pay(id); // Ada
+    let dayo = b.newcomer();
+    b.ajo.join(&id, &dayo, &s(&b.env, "Dayo")); // still rotation 1
+    b.all_pay(id); // Bola
+    b.all_pay(id); // Dayo, end of rotation 1
+    let eze = b.newcomer();
+    assert_eq!(b.ajo.try_join(&id, &eze, &s(&b.env, "Eze")), Err(Ok(Error::FirstRotationOver)));
+    for _ in 0..3 {
+        b.all_pay(id);
+    }
+    let c = b.ajo.get_circle(&id);
+    assert!(c.finished);
+    for (i, m) in [b.ada.clone(), b.bola.clone(), dayo.clone()].iter().enumerate() {
+        if c.owed.get_unchecked(i as u32) > 0 {
+            b.ajo.claim(&id, m);
+        }
+        assert_eq!(b.money.balance(m), PURSE, "member {i} not square");
+    }
+}
+
+#[test]
+fn a_full_thirty_member_circle_finishes_in_one_payment() {
+    let b = setup();
+    let id = b.custom(DUES, opts(ORDER_JOINED, 1, ANYONE));
+    for _ in 1..MAX_MEMBERS {
+        let m = b.newcomer();
+        b.ajo.join(&id, &m, &s(&b.env, "Member"));
+    }
+    assert_eq!(b.ajo.try_join(&id, &b.bola, &s(&b.env, "Bola")), Err(Ok(Error::CircleFull)));
+    b.ajo.start(&id);
+    for _ in 0..MAX_MEMBERS {
+        b.all_pay(id);
+    }
+    assert!(b.ajo.get_circle(&id).finished);
+    b.check_books_balance(id);
+}

@@ -20,6 +20,15 @@
 //! - No stuck money: anything the contract could not deliver, plus catch-up
 //!   shares and returned deposits, waits in the book under the member's name
 //!   until they `claim` it.
+//! - Reputation: every member carries a record across all circles in the
+//!   book (circles joined and completed, turns paid and missed). A host can
+//!   ask that only members with at most N missed turns may join.
+//! - Collecting order: in the order members joined, an order the host sets
+//!   before the start, or a random order drawn when the circle starts.
+//! - Emergency swaps: two members who have not collected yet in this
+//!   rotation can swap places, if both agree.
+//! - Longer circles: up to 30 members, and a circle can run several full
+//!   rotations so everyone collects more than once.
 #![no_std]
 
 use soroban_sdk::{
@@ -59,6 +68,44 @@ pub enum Error {
     CircleFull = 17,
     NeedTwoMembers = 18,
     HostCannotLeave = 19,
+    ReputationTooLow = 20,
+    BadOrder = 21,
+    NoSwapRequest = 22,
+    AlreadyCollected = 23,
+    BadCycles = 24,
+    FirstRotationOver = 25,
+}
+
+/// How the collecting order is decided.
+pub const ORDER_JOINED: u32 = 0;
+pub const ORDER_HOST: u32 = 1;
+pub const ORDER_RANDOM: u32 = 2;
+/// Most full rotations one circle can run.
+pub const MAX_CYCLES: u32 = 12;
+/// `max_missed` value that lets anyone join.
+pub const ANYONE: u32 = u32::MAX;
+
+/// Settings for a circle beyond the basics.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CircleOptions {
+    /// ORDER_JOINED, ORDER_HOST or ORDER_RANDOM.
+    pub order_mode: u32,
+    /// How many full rotations (1 = everyone collects once).
+    pub cycles: u32,
+    /// Only members with at most this many missed turns in past circles may
+    /// join. ANYONE (u32::MAX) for no requirement.
+    pub max_missed: u32,
+}
+
+/// A member's record across every circle in this book.
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Reputation {
+    pub circles_joined: u32,
+    pub circles_completed: u32,
+    pub turns_paid: u32,
+    pub turns_missed: u32,
 }
 
 #[contracttype]
@@ -67,6 +114,9 @@ enum DataKey {
     Token,
     Count,
     Circle(u32),
+    Rep(Address),
+    /// (circle, member who asked) -> member they asked to swap with
+    Swap(u32, Address),
 }
 
 /// One page of the book. The per-member lists (`names`, `paid`, `missed`,
@@ -114,6 +164,12 @@ pub struct Circle {
     pub owed: Vec<i128>,
     /// What is left of each member's deposit.
     pub deposits: Vec<i128>,
+    /// ORDER_JOINED, ORDER_HOST or ORDER_RANDOM.
+    pub order_mode: u32,
+    /// Full rotations this circle runs.
+    pub cycles: u32,
+    /// Join requirement: most missed turns allowed (u32::MAX = anyone).
+    pub max_missed: u32,
 }
 
 #[contractevent]
@@ -201,6 +257,34 @@ pub struct Claimed {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderSet {
+    #[topic]
+    pub id: u32,
+    pub random: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwapAsked {
+    #[topic]
+    pub id: u32,
+    #[topic]
+    pub member: Address,
+    pub with: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Swapped {
+    #[topic]
+    pub id: u32,
+    #[topic]
+    pub member: Address,
+    pub with: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CircleFinished {
     #[topic]
     pub id: u32,
@@ -234,9 +318,35 @@ impl AjoCircle {
         round_duration: u64,
         deposit: i128,
     ) -> Result<u32, Error> {
+        let options = CircleOptions {
+            order_mode: ORDER_JOINED,
+            cycles: 1,
+            max_missed: ANYONE,
+        };
+        Self::create_custom_circle(env, host, name, host_name, contribution, round_duration, deposit, options)
+    }
+
+    /// Open a circle with extra settings: collecting order, number of full
+    /// rotations, and a reputation requirement for joining.
+    pub fn create_custom_circle(
+        env: Env,
+        host: Address,
+        name: String,
+        host_name: String,
+        contribution: i128,
+        round_duration: u64,
+        deposit: i128,
+        options: CircleOptions,
+    ) -> Result<u32, Error> {
         host.require_auth();
         Self::check_name(&name)?;
         Self::check_name(&host_name)?;
+        if options.cycles == 0 || options.cycles > MAX_CYCLES {
+            return Err(Error::BadCycles);
+        }
+        if options.order_mode > ORDER_RANDOM {
+            return Err(Error::BadOrder);
+        }
         if contribution <= 0 || deposit < 0 {
             return Err(Error::BadAmount);
         }
@@ -268,8 +378,11 @@ impl AjoCircle {
             received: Vec::new(&env),
             owed: Vec::new(&env),
             deposits: Vec::new(&env),
+            order_mode: options.order_mode,
+            cycles: options.cycles,
+            max_missed: options.max_missed,
         };
-        Self::add_member(&mut c, &host, &host_name);
+        Self::add_member(&env, &mut c, &host, &host_name);
         if deposit > 0 {
             Self::money(&env).transfer(&host, &env.current_contract_address(), &deposit);
         }
@@ -314,9 +427,17 @@ impl AjoCircle {
         if c.members.len() >= MAX_MEMBERS {
             return Err(Error::CircleFull);
         }
+        if c.max_missed != ANYONE && Self::rep(&env, &member).turns_missed > c.max_missed {
+            return Err(Error::ReputationTooLow);
+        }
 
         let mut amount = c.deposit;
         if c.started {
+            // Late joiners slot in at the end of the first rotation; after
+            // that the order is fixed for the remaining rotations.
+            if c.current_round >= c.members.len() {
+                return Err(Error::FirstRotationOver);
+            }
             if env.ledger().timestamp() > c.round_ends_at {
                 // The current turn must be closed before the order changes.
                 return Err(Error::RoundOverdue);
@@ -333,9 +454,10 @@ impl AjoCircle {
             c.pot += c.contribution;
             c.paid_count += 1;
         }
-        Self::add_member(&mut c, &member, &name);
+        Self::add_member(&env, &mut c, &member, &name);
         if c.started {
             c.paid.set(c.members.len() - 1, true);
+            Self::bump(&env, &member, |r| r.turns_paid += 1);
         }
 
         if amount > 0 {
@@ -375,6 +497,7 @@ impl AjoCircle {
         c.owed.remove(i);
         c.deposits.remove(i);
         Self::save(&env, &c);
+        Self::bump(&env, &member, |r| r.circles_joined = r.circles_joined.saturating_sub(1));
         if refund > 0 {
             Self::money(&env).transfer(&env.current_contract_address(), &member, &refund);
         }
@@ -397,6 +520,9 @@ impl AjoCircle {
         c.open = false;
         c.finished = true;
         Self::release_deposits(&mut c);
+        for m in c.members.iter() {
+            Self::bump(&env, &m, |r| r.circles_joined = r.circles_joined.saturating_sub(1));
+        }
         Self::save(&env, &c);
         Cancelled { id }.publish(&env);
         Ok(())
@@ -414,6 +540,19 @@ impl AjoCircle {
         }
         if c.members.len() < 2 {
             return Err(Error::NeedTwoMembers);
+        }
+        if c.order_mode == ORDER_RANDOM {
+            // Draw the collecting order. Before the start every member is in
+            // the same position (no payments, equal deposits), so only the
+            // members and their names move.
+            let n = c.members.len();
+            let mut order: Vec<u32> = Vec::new(&env);
+            for i in 0..n {
+                order.push_back(i);
+            }
+            env.prng().shuffle(&mut order);
+            Self::reorder(&env, &mut c, &order);
+            OrderSet { id, random: true }.publish(&env);
         }
         let now = env.ledger().timestamp();
         c.started = true;
@@ -437,6 +576,78 @@ impl AjoCircle {
         }
         c.open = open;
         Self::save(&env, &c);
+        Ok(())
+    }
+
+    /// Host only, before the start, in a host-ordered circle: set who
+    /// collects when. `order` lists every member exactly once.
+    pub fn set_order(env: Env, id: u32, order: Vec<Address>) -> Result<(), Error> {
+        let mut c = Self::load(&env, id)?;
+        c.organizer.require_auth();
+        if c.finished {
+            return Err(Error::CircleFinished);
+        }
+        if c.started {
+            return Err(Error::AlreadyStarted);
+        }
+        if c.order_mode != ORDER_HOST || order.len() != c.members.len() {
+            return Err(Error::BadOrder);
+        }
+        let mut positions: Vec<u32> = Vec::new(&env);
+        for m in order.iter() {
+            let i = c.members.first_index_of(&m).ok_or(Error::BadOrder)?;
+            if positions.contains(&i) {
+                return Err(Error::BadOrder);
+            }
+            positions.push_back(i);
+        }
+        Self::reorder(&env, &mut c, &positions);
+        Self::save(&env, &c);
+        OrderSet { id, random: false }.publish(&env);
+        Ok(())
+    }
+
+    /// Ask another member to swap collecting places with you. Both of you
+    /// must not have collected yet in this rotation. Asking again replaces
+    /// your earlier request.
+    pub fn request_swap(env: Env, id: u32, member: Address, with: Address) -> Result<(), Error> {
+        member.require_auth();
+        let c = Self::load(&env, id)?;
+        Self::check_swap(&c, &member, &with)?;
+        let key = DataKey::Swap(id, member.clone());
+        env.storage().persistent().set(&key, &with);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        SwapAsked { id, member, with }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept a swap that `requester` asked you for: you take each other's
+    /// places in the collecting order.
+    pub fn accept_swap(env: Env, id: u32, member: Address, requester: Address) -> Result<(), Error> {
+        member.require_auth();
+        let mut c = Self::load(&env, id)?;
+        let key = DataKey::Swap(id, requester.clone());
+        let asked: Option<Address> = env.storage().persistent().get(&key);
+        if asked != Some(member.clone()) {
+            return Err(Error::NoSwapRequest);
+        }
+        let (a, b) = Self::check_swap(&c, &requester, &member)?;
+        Self::swap_places(&mut c, a, b);
+        env.storage().persistent().remove(&key);
+        Self::save(&env, &c);
+        Swapped {
+            id,
+            member: requester,
+            with: member,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw a swap request you made.
+    pub fn cancel_swap(env: Env, id: u32, member: Address) -> Result<(), Error> {
+        member.require_auth();
+        env.storage().persistent().remove(&DataKey::Swap(id, member));
         Ok(())
     }
 
@@ -467,6 +678,7 @@ impl AjoCircle {
         c.pot += c.contribution;
 
         Self::money(&env).transfer(&member, &env.current_contract_address(), &c.contribution);
+        Self::bump(&env, &member, |r| r.turns_paid += 1);
         Contributed {
             id,
             member,
@@ -536,6 +748,37 @@ impl AjoCircle {
         Self::load(&env, id)
     }
 
+    /// A member's record across every circle in this book.
+    pub fn get_reputation(env: Env, member: Address) -> Reputation {
+        Self::rep(&env, &member)
+    }
+
+    /// Records for several members at once, in the same order.
+    pub fn get_reputations(env: Env, members: Vec<Address>) -> Vec<Reputation> {
+        let mut out = Vec::new(&env);
+        for m in members.iter() {
+            out.push_back(Self::rep(&env, &m));
+        }
+        out
+    }
+
+    /// For each member of the circle, in order, who they have asked to swap
+    /// places with (None if nobody).
+    pub fn get_swap_requests(env: Env, id: u32) -> Result<Vec<Option<Address>>, Error> {
+        let c = Self::load(&env, id)?;
+        let mut out = Vec::new(&env);
+        for m in c.members.iter() {
+            let asked: Option<Address> = env.storage().persistent().get(&DataKey::Swap(id, m));
+            out.push_back(asked);
+        }
+        Ok(out)
+    }
+
+    /// Who `member` has asked to swap places with in this circle, if anyone.
+    pub fn get_swap_request(env: Env, id: u32, member: Address) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Swap(id, member))
+    }
+
     /// Up to `limit` circles starting at `start`, oldest first.
     pub fn get_circles(env: Env, start: u32, limit: u32) -> Vec<Circle> {
         let count = Self::circle_count(env.clone());
@@ -580,8 +823,94 @@ impl AjoCircle {
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    fn rep(env: &Env, member: &Address) -> Reputation {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Rep(member.clone()))
+            .unwrap_or_default()
+    }
+
+    fn put_rep(env: &Env, member: &Address, r: &Reputation) {
+        let key = DataKey::Rep(member.clone());
+        env.storage().persistent().set(&key, r);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn bump(env: &Env, member: &Address, change: impl FnOnce(&mut Reputation)) {
+        let mut r = Self::rep(env, member);
+        change(&mut r);
+        Self::put_rep(env, member, &r);
+    }
+
+    /// Rebuild the per-member lists so that new position i holds the member
+    /// that was at old position order[i].
+    fn reorder(env: &Env, c: &mut Circle, order: &Vec<u32>) {
+        let (mut m, mut nm, mut pd, mut ms, mut rc, mut ow, mut dp) = (
+            Vec::new(env),
+            Vec::new(env),
+            Vec::new(env),
+            Vec::new(env),
+            Vec::new(env),
+            Vec::new(env),
+            Vec::new(env),
+        );
+        for i in order.iter() {
+            m.push_back(c.members.get_unchecked(i));
+            nm.push_back(c.names.get_unchecked(i));
+            pd.push_back(c.paid.get_unchecked(i));
+            ms.push_back(c.missed.get_unchecked(i));
+            rc.push_back(c.received.get_unchecked(i));
+            ow.push_back(c.owed.get_unchecked(i));
+            dp.push_back(c.deposits.get_unchecked(i));
+        }
+        c.members = m;
+        c.names = nm;
+        c.paid = pd;
+        c.missed = ms;
+        c.received = rc;
+        c.owed = ow;
+        c.deposits = dp;
+    }
+
+    /// Both members are in the circle and neither has collected yet in the
+    /// current rotation. Returns their positions.
+    fn check_swap(c: &Circle, a: &Address, b: &Address) -> Result<(u32, u32), Error> {
+        if c.finished {
+            return Err(Error::CircleFinished);
+        }
+        let pa = c.members.first_index_of(a).ok_or(Error::NotAMember)?;
+        let pb = c.members.first_index_of(b).ok_or(Error::NotAMember)?;
+        if pa == pb {
+            return Err(Error::BadOrder);
+        }
+        if c.started {
+            let here = c.current_round % c.members.len();
+            if pa < here || pb < here {
+                return Err(Error::AlreadyCollected);
+            }
+        }
+        Ok((pa, pb))
+    }
+
+    fn swap_places(c: &mut Circle, a: u32, b: u32) {
+        fn sw<T: soroban_sdk::IntoVal<soroban_sdk::Env, soroban_sdk::Val> + soroban_sdk::TryFromVal<soroban_sdk::Env, soroban_sdk::Val>>(v: &mut Vec<T>, a: u32, b: u32) {
+            let x = v.get_unchecked(a);
+            let y = v.get_unchecked(b);
+            v.set(a, y);
+            v.set(b, x);
+        }
+        sw(&mut c.members, a, b);
+        sw(&mut c.names, a, b);
+        sw(&mut c.paid, a, b);
+        sw(&mut c.missed, a, b);
+        sw(&mut c.received, a, b);
+        sw(&mut c.owed, a, b);
+        sw(&mut c.deposits, a, b);
+    }
+
     /// Write a new member at the end of the book, with their deposit.
-    fn add_member(c: &mut Circle, member: &Address, name: &String) {
+    fn add_member(env: &Env, c: &mut Circle, member: &Address, name: &String) {
+        Self::bump(env, member, |r| r.circles_joined += 1);
         c.members.push_back(member.clone());
         c.names.push_back(name.clone());
         c.paid.push_back(false);
@@ -607,12 +936,27 @@ impl AjoCircle {
     fn payout(env: &Env, c: &mut Circle) {
         let round = c.current_round;
         let n = c.members.len();
-        let recipient = c.members.get_unchecked(round);
+        let pos = round % n;
+        let recipient = c.members.get_unchecked(pos);
+        let finishing = round + 1 == n * c.cycles;
 
         let mut defaulters = 0u32;
         let mut covered = 0u32;
         for i in 0..n {
-            if !c.paid.get_unchecked(i) {
+            let missed_now = !c.paid.get_unchecked(i);
+            if missed_now || finishing {
+                // One reputation write per member, even at the last turn.
+                let m = c.members.get_unchecked(i);
+                Self::bump(env, &m, |r| {
+                    if missed_now {
+                        r.turns_missed += 1;
+                    }
+                    if finishing {
+                        r.circles_completed += 1;
+                    }
+                });
+            }
+            if missed_now {
                 c.missed.set(i, c.missed.get_unchecked(i) + 1);
                 defaulters += 1;
                 // A deposit pays the share of a member who did not.
@@ -627,7 +971,7 @@ impl AjoCircle {
         }
 
         let amount = c.pot;
-        c.received.set(round, amount);
+        c.received.set(pos, c.received.get_unchecked(pos) + amount);
         c.pot = 0;
         c.paid_count = 0;
         c.current_round = round + 1;
@@ -649,7 +993,7 @@ impl AjoCircle {
             let sent =
                 Self::money(env).try_transfer(&env.current_contract_address(), &recipient, &amount);
             if !matches!(sent, Ok(Ok(()))) {
-                c.owed.set(round, c.owed.get_unchecked(round) + amount);
+                c.owed.set(pos, c.owed.get_unchecked(pos) + amount);
             }
         }
         PaidOut {
@@ -662,7 +1006,7 @@ impl AjoCircle {
         }
         .publish(env);
 
-        if c.current_round == n {
+        if finishing {
             c.finished = true;
             c.open = false;
             Self::release_deposits(c);
