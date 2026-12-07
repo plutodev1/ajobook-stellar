@@ -91,8 +91,18 @@ only start their circle, open or close joining, and call it off before it starts
 - Naira on and off ramps through Stellar anchors
 - Passkey wallets, so members need no browser extension or seed phrase
 - Sponsored fees, so members never need XLM
-- Reputation that follows a member from one circle to the next
 - A pilot with a real circle in Port Harcourt through ChainConnect NG
+
+## Contributing
+
+AjoBook is part of the [Stellar Wave Program on Drips](https://www.drips.network/wave/stellar):
+issues labelled **`Stellar Wave`** earn Wave points when they're merged. Read
+[CONTRIBUTING.md](CONTRIBUTING.md) to set up and pick an issue. Native speakers of Pidgin, Yorùbá, Igbo
+or Hausa are especially welcome.
+
+## License
+
+[MIT](LICENSE)
 
 ## Credits
 
